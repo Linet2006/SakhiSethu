@@ -1,0 +1,27 @@
+# Dependencies & build output
+node_modules/
+dist/
+.vite/
+
+# Local environment & secrets
+.env
+.env.local
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Runtime uploads
+uploads/
+backend/uploads/
+
+# Raw DAY-NRLM datasets containing banking or sensitive fields
+*.xlsx
+data/*.xlsx
+data/**/*.xlsx
+
+# OS & temporary merge files
+.DS_Store
+Thumbs.db
+_tmp_merge/

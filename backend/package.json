@@ -1,0 +1,25 @@
+{
+  "name": "sakhisetu-backend",
+  "version": "1.0.0",
+  "description": "SakhiSetu ACID PostgreSQL + Express backend with SSE real-time sync",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "db:init": "node src/db/initDb.js",
+    "db:seed": "node src/db/seed.js",
+    "test": "node --test tests/ledgerService.test.mjs tests/buyerLeaderFlow.test.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.4.0",
+    "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.1",
+    "pg": "^8.12.0"
+  }
+}

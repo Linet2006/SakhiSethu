@@ -1,0 +1,16 @@
+{
+  "name": "SakhiSetu",
+  "short_name": "SakhiSetu",
+  "description": "Digital Backbone for Rural India Self-Help Groups' Bulk Orders",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF8F3",
+  "theme_color": "#072B27",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
