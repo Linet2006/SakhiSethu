@@ -9,8 +9,17 @@ import { SakhiAccount, SakhiGroup, SakhiSharedWork, SakhiTotalEarnings } from '.
 import LeaderLayout from './leader/LeaderLayout';
 import { LeaderOverview, LeaderOrdersAndQC } from './leader/LeaderOverviewAndOrders';
 import { LeaderVoting, LeaderPayouts, LeaderComms } from './leader/LeaderVotingPayoutsComms';
-import { LeaderProfile, LeaderExports } from './leader/LeaderMenuPages';
+import { LeaderProfile, LeaderSettings, LeaderExports } from './leader/LeaderMenuPages';
 import BuyerPortalApp from './buyer/BuyerPortalApp';
+import BuyerLayout from './buyer/marketplace/BuyerLayout';
+import BuyerHome from './buyer/marketplace/BuyerHome';
+import BuyerGroupDetail from './buyer/marketplace/BuyerGroupDetail';
+import {
+  BuyerAccount,
+  BuyerOrders,
+  BuyerPayments,
+  BuyerAIAssistant,
+} from './buyer/marketplace/BuyerOrdersAndPayments';
 
 export default function App() {
   return (
@@ -37,9 +46,18 @@ export default function App() {
             <Route path="payouts" element={<LeaderPayouts />} />
             <Route path="comms" element={<LeaderComms />} />
             <Route path="profile" element={<LeaderProfile />} />
+            <Route path="settings" element={<LeaderSettings />} />
             <Route path="exports" element={<LeaderExports />} />
           </Route>
           <Route path="/buyer" element={<BuyerPortalApp />} />
+          <Route path="/buyer/marketplace" element={<BuyerLayout />}>
+            <Route index element={<BuyerHome />} />
+            <Route path="group/:gid" element={<BuyerGroupDetail />} />
+            <Route path="orders" element={<BuyerOrders />} />
+            <Route path="payments" element={<BuyerPayments />} />
+            <Route path="account" element={<BuyerAccount />} />
+            <Route path="assistant" element={<BuyerAIAssistant />} />
+          </Route>
         </Routes>
       </BrowserRouter>
     </GroupSyncProvider>

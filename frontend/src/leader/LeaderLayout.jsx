@@ -8,6 +8,7 @@ import {
     Mic,
     PackageCheck,
     FileSpreadsheet,
+    SlidersHorizontal,
     LayoutDashboard,
     ClipboardCheck,
     PhoneCall,
@@ -109,6 +110,17 @@ export default function LeaderLayout() {
                                 >
                                     <span className="flex items-center gap-3">
                                         <Users className="h-4 w-4 text-[#F5A623]" /> Group Profile
+                                    </span>
+                                    <ChevronRight className="h-4 w-4 text-emerald-200/50" />
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => goTo('/leader/settings')}
+                                    className="flex w-full items-center justify-between rounded-xl px-3.5 py-3 text-sm font-medium text-emerald-50 transition hover:bg-white/10"
+                                >
+                                    <span className="flex items-center gap-3">
+                                        <SlidersHorizontal className="h-4 w-4 text-[#F5A623]" /> Pricing, QR &amp; Availability
                                     </span>
                                     <ChevronRight className="h-4 w-4 text-emerald-200/50" />
                                 </button>

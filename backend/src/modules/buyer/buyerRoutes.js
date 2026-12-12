@@ -36,6 +36,22 @@ const DEFAULT_PRICE_BANDS = {
 
 const VALID_KYC_STATUSES = new Set(['PENDING', 'VERIFIED', 'REJECTED']);
 const VALID_CATEGORIES = new Set(['GARMENTS', 'FOOD', 'HANDICRAFTS']);
+const DATE_YYYY_MM_DD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PAYMENT_UNLOCKED_STATUSES = new Set([
+    'awaiting_initial_payment',
+    'initial_payment_submitted',
+    'in_production',
+    'awaiting_final_payment',
+    'final_payment_submitted',
+    'distributing_payouts',
+    'settled',
+    'IN_PRODUCTION',
+    'QUALITY_GATE',
+    'DISPATCHED',
+    'DELIVERED',
+    'SETTLED',
+]);
 
 function round2(val) {
     return Number((Number(val) || 0).toFixed(2));
@@ -126,11 +142,42 @@ async function requireBuyerAuth(req, res, next) {
                         req.user.buyerId,
                     ]);
                     buyer = bRes.rows[0] || null;
-                } else if (req.user.id) {
+                }
+                if (!buyer && req.user.id) {
                     const bRes = await db.query('SELECT * FROM buyers WHERE user_id = $1 LIMIT 1', [
                         req.user.id,
                     ]);
                     buyer = bRes.rows[0] || null;
+                }
+                if (!buyer && req.user.id) {
+                    const uRes = await db.query(
+                        "SELECT * FROM users WHERE id = $1 AND role = 'buyer' LIMIT 1",
+                        [req.user.id]
+                    );
+                    const userRow = uRes.rows[0];
+                    if (userRow) {
+                        const digits10 = String(userRow.phone_number || '').replace(/\D/g, '').slice(-10);
+                        const e164Phone = digits10.length === 10 ? `+91${digits10}` : String(userRow.phone_number || '');
+                        const shipAddr = {
+                            street: userRow.address || '',
+                            city: 'Guwahati',
+                            district: 'Kamrup',
+                            state: 'Assam',
+                            pincode: userRow.pincode || '781001',
+                            lat: 26.1445,
+                            lng: 91.7362,
+                        };
+                        const insRes = await db.query(
+                            `INSERT INTO buyers (user_id, contact_name, phone, shipping_address, kyc_status)
+                             VALUES ($1, $2, $3, $4::jsonb, 'PENDING')
+                             ON CONFLICT (phone) DO UPDATE SET
+                                user_id = COALESCE(buyers.user_id, EXCLUDED.user_id),
+                                updated_at = NOW()
+                             RETURNING *`,
+                            [userRow.id, userRow.name, e164Phone, JSON.stringify(shipAddr)]
+                        );
+                        buyer = insRes.rows[0] || null;
+                    }
                 }
 
                 if (!buyer) {
@@ -282,6 +329,131 @@ router.post('/auth/verify-otp', async (req, res) => {
 // GET /api/buyer/me
 router.get('/me', requireBuyerAuth, async (req, res) => {
     return res.json({ buyer: req.buyer });
+});
+
+// GET /api/buyer/account (Marketplace account summary compatible with password & OTP buyers)
+router.get('/account', requireBuyerAuth, async (req, res) => {
+    try {
+        let userRow = null;
+        if (req.buyer.user_id) {
+            const uRes = await db.query(
+                'SELECT id, name, phone_number, address, pincode FROM users WHERE id = $1 LIMIT 1',
+                [req.buyer.user_id]
+            );
+            userRow = uRes.rows[0] || null;
+        }
+        const ship = req.buyer.shipping_address || {};
+        const fallbackAddr = [ship.street, ship.city, ship.state].filter(Boolean).join(', ');
+        return res.json({
+            account: {
+                id: userRow?.id || req.buyer.id,
+                buyer_id: req.buyer.id,
+                name: userRow?.name || req.buyer.contact_name,
+                phone_number: userRow?.phone_number || req.buyer.phone,
+                address: userRow?.address || fallbackAddr || '—',
+                pincode: userRow?.pincode || ship.pincode || '—',
+                kyc_status: req.buyer.kyc_status,
+            },
+        });
+    } catch (err) {
+        console.error('[Buyer Account Error]', err);
+        return res.status(500).json({ error: 'Failed to load buyer account.' });
+    }
+});
+
+// GET /api/buyer/groups (Privacy-safe Direct Service Marketplace discovery — NO phone/email/UPI)
+router.get('/groups', requireBuyerAuth, async (req, res) => {
+    try {
+        const search = String(req.query.search || '').trim();
+        const category = String(req.query.category || '').trim().toLowerCase();
+        const pincode = String(req.query.pincode || '').trim();
+
+        const params = [];
+        const where = [];
+
+        if (category) {
+            params.push(category);
+            where.push(`LOWER(g.category) = $${params.length}`);
+        }
+        if (pincode) {
+            params.push(pincode);
+            where.push(`u.pincode = $${params.length}`);
+        }
+        if (search) {
+            params.push(`%${search}%`);
+            where.push(
+                `(g.group_name ILIKE $${params.length} OR g.group_work ILIKE $${params.length} OR COALESCE(smp.block_name, '') ILIKE $${params.length} OR COALESCE(smp.district, '') ILIKE $${params.length})`
+            );
+        }
+
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+        const resGroups = await db.query(
+            `SELECT g.gid, g.shg_id, g.group_name, g.group_work, g.category, g.cover_image_url,
+                    g.per_person_daily_wage, g.margin_percent, g.travel_expense,
+                    g.initial_payment_percent, g.happiness_score, g.total_ratings,
+                    u.pincode,
+                    smp.nrlm_shg_code, smp.block_name, smp.district, smp.state,
+                    smp.primary_category, smp.specialties, smp.avg_quality_score,
+                    COUNT(DISTINCT sp.user_id)::int AS member_count
+             FROM shg_groups g
+             JOIN users u ON u.id = g.leader_id
+             LEFT JOIN shg_matching_profiles smp ON smp.shg_id = g.shg_id
+             LEFT JOIN sakhi_profiles sp ON sp.gid = g.gid
+             ${whereSql}
+             GROUP BY g.gid, u.pincode, smp.nrlm_shg_code, smp.block_name, smp.district,
+                      smp.state, smp.primary_category, smp.specialties, smp.avg_quality_score
+             ORDER BY g.happiness_score DESC, g.created_at DESC`,
+            params
+        );
+
+        return res.json({ groups: resGroups.rows });
+    } catch (err) {
+        console.error('[Buyer Groups List Error]', err);
+        return res.status(500).json({ error: 'Failed to load SHG groups.' });
+    }
+});
+
+// GET /api/buyer/groups/:gid (Privacy-safe SHG profile & unavailable calendar — NO phone/email/UPI)
+router.get('/groups/:gid', requireBuyerAuth, async (req, res) => {
+    try {
+        const { gid } = req.params;
+        const gRes = await db.query(
+            `SELECT g.gid, g.shg_id, g.group_name, g.group_work, g.category, g.cover_image_url,
+                    g.per_person_daily_wage, g.margin_percent, g.travel_expense,
+                    g.initial_payment_percent, g.happiness_score, g.total_ratings,
+                    u.pincode,
+                    smp.nrlm_shg_code, smp.block_name, smp.district, smp.state,
+                    smp.primary_category, smp.specialties, smp.avg_quality_score,
+                    COUNT(DISTINCT sp.user_id)::int AS member_count
+             FROM shg_groups g
+             JOIN users u ON u.id = g.leader_id
+             LEFT JOIN shg_matching_profiles smp ON smp.shg_id = g.shg_id
+             LEFT JOIN sakhi_profiles sp ON sp.gid = g.gid
+             WHERE g.gid = $1
+             GROUP BY g.gid, u.pincode, smp.nrlm_shg_code, smp.block_name, smp.district,
+                      smp.state, smp.primary_category, smp.specialties, smp.avg_quality_score`,
+            [gid]
+        );
+        if (gRes.rows.length === 0) {
+            return res.status(404).json({ error: 'SHG group not found.' });
+        }
+
+        const datesRes = await db.query(
+            `SELECT TO_CHAR(unavailable_date, 'YYYY-MM-DD') AS date_str
+             FROM shg_unavailable_dates
+             WHERE gid = $1
+             ORDER BY unavailable_date ASC`,
+            [gid]
+        );
+
+        return res.json({
+            group: gRes.rows[0],
+            unavailable_dates: datesRes.rows.map((r) => r.date_str),
+        });
+    } catch (err) {
+        console.error('[Buyer Group Detail Error]', err);
+        return res.status(500).json({ error: 'Failed to load SHG group details.' });
+    }
 });
 
 // PATCH /api/buyer/profile
@@ -498,10 +670,155 @@ async function generateUniqueOrderCode(client) {
     return `ORD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
-// POST /api/buyer/orders
+// POST /api/buyer/orders (Handles both Bulk B2B RFQ creation and Direct SHG Service Bookings)
 router.post('/orders', requireBuyerAuth, async (req, res) => {
     try {
         const body = req.body || {};
+
+        // Branch 1: Direct SHG Service Booking ({ gid, booked_dates, workers_booked, notes, idempotency_key })
+        if (body.gid && Array.isArray(body.booked_dates)) {
+            const gid = String(body.gid || '').trim();
+            const workers = Number(body.workers_booked);
+            const notes = String(body.notes || '').trim();
+            const idempotencyKey = body.idempotency_key ? String(body.idempotency_key).trim() : null;
+            const rawDates = body.booked_dates;
+
+            if (!gid || !Number.isInteger(workers) || workers < 1) {
+                return res.status(400).json({ error: 'gid and positive integer workers_booked are required.' });
+            }
+
+            const bookedDates = [...new Set(rawDates.map((d) => String(d || '').trim()))].sort();
+            if (bookedDates.length === 0 || bookedDates.some((d) => !DATE_YYYY_MM_DD_REGEX.test(d))) {
+                return res.status(400).json({ error: 'All booked_dates must be valid YYYY-MM-DD dates.' });
+            }
+
+            const todayStr = new Date().toISOString().slice(0, 10);
+            if (bookedDates.some((d) => d < todayStr)) {
+                return res.status(400).json({ error: 'Cannot book past dates.' });
+            }
+
+            if (idempotencyKey) {
+                const existing = await db.query(
+                    'SELECT * FROM bulk_orders WHERE idempotency_key = $1 LIMIT 1',
+                    [idempotencyKey]
+                );
+                if (existing.rows.length > 0) {
+                    const row = existing.rows[0];
+                    return res.json({ order: { ...row, order_id: row.order_code }, deduplicated: true });
+                }
+            }
+
+            const createdBooking = await db.withTransaction(async (client) => {
+                const gRes = await client.query(
+                    'SELECT * FROM shg_groups WHERE gid = $1 FOR SHARE',
+                    [gid]
+                );
+                if (gRes.rows.length === 0) {
+                    throw makeError('Selected SHG group not found.', 404);
+                }
+                const g = gRes.rows[0];
+
+                const countRes = await client.query(
+                    'SELECT COUNT(*)::int AS member_count FROM sakhi_profiles WHERE gid = $1',
+                    [gid]
+                );
+                const memberCount = Number(countRes.rows[0]?.member_count) || 0;
+                if (memberCount < 1 || workers > memberCount) {
+                    throw makeError(`Group has only ${memberCount} Sakhis available.`, 400);
+                }
+
+                const conflictRes = await client.query(
+                    `SELECT TO_CHAR(unavailable_date, 'YYYY-MM-DD') AS date_str
+                     FROM shg_unavailable_dates
+                     WHERE gid = $1 AND unavailable_date = ANY($2::date[])`,
+                    [gid, bookedDates]
+                );
+                if (conflictRes.rows.length > 0) {
+                    const list = conflictRes.rows.map((r) => r.date_str).join(', ');
+                    throw makeError(`Selected date(s) are already unavailable: ${list}`, 409);
+                }
+
+                const days = bookedDates.length;
+                const dailyWage = Number(g.per_person_daily_wage) || 0;
+                const marginPct = Number(g.margin_percent) || 0;
+                const travelExpense = Number(g.travel_expense) || 0;
+                const initPct = Number(g.initial_payment_percent) || 30;
+
+                const baseWage = workers * days * dailyWage;
+                const marginAmt = baseWage * (marginPct / 100);
+                const totalPrice = round2(baseWage + marginAmt + travelExpense);
+                const initialAmount = Math.round((totalPrice * initPct) / 100);
+                const remainingAmount = round2(totalPrice - initialAmount);
+
+                const orderCode = await generateUniqueOrderCode(client);
+                const title = String(body.title || '').trim() || `Service Booking — ${g.group_name}`;
+                const latestBookedDate = bookedDates[bookedDates.length - 1];
+
+                const insertRes = await client.query(
+                    `INSERT INTO bulk_orders (
+                        order_code, buyer_id, assigned_shg_id, gid, order_type,
+                        title, category, task_type, quantity,
+                        booked_dates, workers_booked, target_deadline, sample_required,
+                        material_cost, labour_cost, margin_percent, unit_quote, total_price,
+                        agreed_unit_price, buyer_fee_percent, buyer_fee_amount, total_buyer_payable,
+                        initial_payment_percent, initial_amount, amount_paid, remaining_amount,
+                        initial_payment_status, final_payment_status, delivery_status,
+                        status, notes, idempotency_key
+                    ) VALUES (
+                        $1, $2::uuid, $3::uuid, $4, 'service_booking',
+                        $5, 'service', 'SHG Service Booking', $6,
+                        $7::jsonb, $8, $9::date, FALSE,
+                        0, $10, $11, $12, $13,
+                        $12, 0.00, 0.00, $13,
+                        $14, $15, 0, $16,
+                        'locked', 'locked', 'pending',
+                        'pending_leader_review', $17, $18
+                    )
+                    RETURNING *`,
+                    [
+                        orderCode,
+                        req.buyerId,
+                        g.shg_id || null,
+                        gid,
+                        title,
+                        workers * days,
+                        JSON.stringify(bookedDates),
+                        workers,
+                        latestBookedDate,
+                        round2(baseWage),
+                        marginPct,
+                        dailyWage,
+                        totalPrice,
+                        initPct,
+                        initialAmount,
+                        remainingAmount,
+                        notes,
+                        idempotencyKey,
+                    ]
+                );
+
+                return insertRes.rows[0];
+            });
+
+            const formatted = { ...createdBooking, order_id: createdBooking.order_code };
+            broadcastToGroup(gid, 'ORDER_UPDATED', formatted);
+            broadcastToGroup(gid, 'BUYER_ORDER_REQUESTED', {
+                orderId: createdBooking.id,
+                orderCode: createdBooking.order_code,
+                title: createdBooking.title,
+                quantity: createdBooking.quantity,
+                category: createdBooking.category,
+            });
+            broadcastToBuyer(req.buyerId, 'ORDER_CREATED', {
+                orderId: createdBooking.id,
+                orderCode: createdBooking.order_code,
+                status: createdBooking.status,
+            });
+
+            return res.status(201).json({ order: formatted, deduplicated: false });
+        }
+
+        // Branch 2: Bulk B2B RFQ Order Creation
         const title = String(body.title || '').trim();
         const category = String(body.category || '').toUpperCase().trim();
         const quantity = Number(body.quantity);
@@ -761,6 +1078,9 @@ router.post('/orders', requireBuyerAuth, async (req, res) => {
             quotes: created.quotes,
         });
     } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
         console.error('[Create Buyer Order Error]', err);
         return res.status(500).json({ error: 'Failed to create buyer bulk order.' });
     }
@@ -771,12 +1091,14 @@ router.get('/orders', requireBuyerAuth, async (req, res) => {
     try {
         const ordersRes = await db.query(
             `SELECT bo.*,
+                    g.group_name, g.group_work,
                     smp.shg_name AS assigned_shg_name,
                     smp.block_name AS assigned_shg_block,
                     smp.district AS assigned_shg_district,
                     smp.state AS assigned_shg_state
              FROM bulk_orders bo
-             LEFT JOIN shg_matching_profiles smp ON smp.shg_id = bo.assigned_shg_id
+             LEFT JOIN shg_groups g ON g.gid = bo.gid
+             LEFT JOIN shg_matching_profiles smp ON smp.shg_id = COALESCE(bo.assigned_shg_id, g.shg_id)
              WHERE bo.buyer_id = $1::uuid
              ORDER BY bo.created_at DESC`,
             [req.buyerId]
@@ -837,6 +1159,9 @@ router.get('/orders', requireBuyerAuth, async (req, res) => {
 
         const enrichedOrders = orders.map((o) => ({
             ...o,
+            order_id: o.order_code,
+            group_name: o.group_name || o.assigned_shg_name || null,
+            group_work: o.group_work || null,
             specification: specByOrder.get(o.id) || null,
             preferences: prefByOrder.get(o.id) || null,
             quotes: quotesByOrder.get(o.id) || [],
@@ -1379,5 +1704,211 @@ router.post(
         }
     }
 );
+
+// ============================================================================
+// 5. DIRECT SERVICE MARKETPLACE TWO-STAGE UPI PAYMENTS & HAPPINESS RATINGS
+// ============================================================================
+
+async function resolveBuyerOrderForUpdate(client, orderRef, buyerId) {
+    const refStr = String(orderRef || '').trim();
+    const byUuid = UUID_REGEX.test(refStr);
+    const resOrder = await client.query(
+        byUuid
+            ? 'SELECT * FROM bulk_orders WHERE id = $1::uuid AND buyer_id = $2::uuid FOR UPDATE'
+            : 'SELECT * FROM bulk_orders WHERE order_code = $1 AND buyer_id = $2::uuid FOR UPDATE',
+        [refStr, buyerId]
+    );
+    return resOrder.rows[0] || null;
+}
+
+// GET /api/buyer/payments
+router.get('/payments', requireBuyerAuth, async (req, res) => {
+    try {
+        const payRes = await db.query(
+            `SELECT bo.id, bo.order_code, bo.gid, g.group_name, bo.title, bo.status,
+                    bo.total_price, bo.initial_payment_percent, bo.initial_amount,
+                    bo.amount_paid, bo.remaining_amount,
+                    bo.initial_payment_status, bo.initial_payment_utr,
+                    bo.final_payment_status, bo.final_payment_utr,
+                    g.upi_id, g.upi_qr_url, u.phone_number AS leader_phone
+             FROM bulk_orders bo
+             JOIN shg_groups g ON g.gid = bo.gid
+             JOIN users u ON u.id = g.leader_id
+             WHERE bo.buyer_id = $1::uuid AND bo.order_type = 'service_booking'
+             ORDER BY bo.created_at DESC`,
+            [req.buyerId]
+        );
+
+        // TWO-STAGE PRIVACY GATE: Reveal UPI QR, UPI ID, and Leader Phone ONLY after Leader accepts order
+        const payments = payRes.rows.map((row) => {
+            const unlocked = PAYMENT_UNLOCKED_STATUSES.has(row.status);
+            return {
+                id: row.id,
+                order_id: row.order_code,
+                gid: row.gid,
+                group_name: row.group_name,
+                title: row.title,
+                status: row.status,
+                total_price: Number(row.total_price),
+                initial_payment_percent: Number(row.initial_payment_percent),
+                initial_amount: Number(row.initial_amount),
+                amount_paid: Number(row.amount_paid),
+                remaining_amount: Number(row.remaining_amount),
+                initial_payment_status: row.initial_payment_status,
+                initial_payment_utr: row.initial_payment_utr,
+                final_payment_status: row.final_payment_status,
+                final_payment_utr: row.final_payment_utr,
+                upi_id: unlocked ? row.upi_id : null,
+                upi_qr_url: unlocked ? row.upi_qr_url : null,
+                leader_phone: unlocked ? row.leader_phone : null,
+            };
+        });
+
+        return res.json({ payments });
+    } catch (err) {
+        console.error('[Buyer Payments Error]', err);
+        return res.status(500).json({ error: 'Failed to load buyer payments.' });
+    }
+});
+
+// POST /api/buyer/orders/:orderId/pay
+router.post('/orders/:orderId/pay', requireBuyerAuth, async (req, res) => {
+    const { orderId } = req.params;
+    const paymentStage = String(req.body?.paymentStage || '').toLowerCase();
+    const utr = String(req.body?.utr || '').trim();
+
+    if ((paymentStage !== 'initial' && paymentStage !== 'final') || !utr) {
+        return res.status(400).json({ error: "paymentStage ('initial' | 'final') and utr are required." });
+    }
+
+    try {
+        const updated = await db.withTransaction(async (client) => {
+            const order = await resolveBuyerOrderForUpdate(client, orderId, req.buyerId);
+            if (!order) {
+                throw makeError('Order not found.', 404);
+            }
+
+            if (paymentStage === 'initial') {
+                if (order.status !== 'awaiting_initial_payment' && order.initial_payment_status !== 'pending') {
+                    throw makeError('Initial payment is not currently unlocked for this order.', 400);
+                }
+                const upRes = await client.query(
+                    `UPDATE bulk_orders
+                     SET initial_payment_utr = $1,
+                         initial_payment_status = 'submitted',
+                         status = 'initial_payment_submitted',
+                         updated_at = NOW()
+                     WHERE id = $2::uuid
+                     RETURNING *`,
+                    [utr, order.id]
+                );
+                return upRes.rows[0];
+            }
+
+            if (order.status !== 'awaiting_final_payment' && order.final_payment_status !== 'pending') {
+                throw makeError('Final payment is not currently unlocked for this order.', 400);
+            }
+            const upRes = await client.query(
+                `UPDATE bulk_orders
+                 SET final_payment_utr = $1,
+                     final_payment_status = 'submitted',
+                     status = 'final_payment_submitted',
+                     updated_at = NOW()
+                 WHERE id = $2::uuid
+                 RETURNING *`,
+                [utr, order.id]
+            );
+            return upRes.rows[0];
+        });
+
+        if (updated.gid) {
+            broadcastToGroup(updated.gid, 'PAYMENT_SUBMITTED', {
+                orderId: updated.order_code,
+                orderUuid: updated.id,
+                paymentStage,
+                utr,
+                status: updated.status,
+            });
+        }
+        broadcastToBuyer(req.buyerId, 'PAYMENT_SUBMITTED', {
+            orderId: updated.order_code,
+            orderUuid: updated.id,
+            paymentStage,
+            status: updated.status,
+        });
+        return res.json({ order: { ...updated, order_id: updated.order_code } });
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Buyer Pay Error]', err);
+        return res.status(500).json({ error: 'Failed to submit payment UTR.' });
+    }
+});
+
+// POST /api/buyer/orders/:orderId/rate
+router.post('/orders/:orderId/rate', requireBuyerAuth, async (req, res) => {
+    const { orderId } = req.params;
+    const rating = Number(req.body?.rating);
+
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+        return res.status(400).json({ error: 'Rating must be between 1 and 5.' });
+    }
+
+    try {
+        const result = await db.withTransaction(async (client) => {
+            const order = await resolveBuyerOrderForUpdate(client, orderId, req.buyerId);
+            if (!order) {
+                throw makeError('Order not found.', 404);
+            }
+            if (!['settled', 'SETTLED', 'DELIVERED'].includes(order.status)) {
+                throw makeError('Ratings can only be submitted once the order is settled or delivered.', 400);
+            }
+            if (order.buyer_rating !== null) {
+                throw makeError('You have already rated this order.', 409);
+            }
+            if (!order.gid) {
+                throw makeError('This order is not linked to an active SHG group.', 400);
+            }
+
+            await client.query(
+                'UPDATE bulk_orders SET buyer_rating = $1, updated_at = NOW() WHERE id = $2::uuid',
+                [rating, order.id]
+            );
+
+            const groupRes = await client.query(
+                'SELECT happiness_score, total_ratings FROM shg_groups WHERE gid = $1 FOR UPDATE',
+                [order.gid]
+            );
+            const g = groupRes.rows[0];
+            const prevScore = Number(g.happiness_score) || 0;
+            const prevCount = Number(g.total_ratings) || 0;
+            const nextCount = prevCount + 1;
+            const nextScore = Number(((prevScore * prevCount + rating) / nextCount).toFixed(2));
+
+            await client.query(
+                'UPDATE shg_groups SET happiness_score = $1, total_ratings = $2 WHERE gid = $3',
+                [nextScore, nextCount, order.gid]
+            );
+
+            return {
+                orderId: order.order_code,
+                gid: order.gid,
+                rating,
+                happiness_score: nextScore,
+                total_ratings: nextCount,
+            };
+        });
+
+        broadcastToGroup(result.gid, 'GROUP_RATED', result);
+        return res.json(result);
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Buyer Rate Error]', err);
+        return res.status(500).json({ error: 'Failed to submit rating.' });
+    }
+});
 
 module.exports = router;

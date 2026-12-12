@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   MapPin,
   Phone,
   SlidersHorizontal,
+  Store,
   User,
   X,
 } from 'lucide-react';
@@ -52,6 +53,7 @@ import ShgRecommendationList from './components/ShgRecommendationList';
 import QuotesAndOrdersView from './components/QuotesAndOrdersView';
 import SchemaInspectorModal from './components/SchemaInspectorModal';
 import BuyerProfileDrawer from './components/BuyerProfileDrawer';
+import { BuyerAIAssistant } from './marketplace/BuyerOrdersAndPayments';
 
 function normalizeServerOrdersState(serverOrders = [], defaultGeo = null) {
   const flatOrders = [];
@@ -66,6 +68,9 @@ function normalizeServerOrdersState(serverOrders = [], defaultGeo = null) {
   const nextAiPrefsById = {};
 
   for (const ord of serverOrders) {
+    if (ord.order_type === 'service_booking') {
+      continue;
+    }
     const cleanOrder = {
       ...ord,
       isPersisted: true,
@@ -207,6 +212,7 @@ export default function BuyerPortalApp() {
   const [orderDeliveries, setOrderDeliveries] = useState(() => hydrated?.orderDeliveries || []);
 
   const [showSchemaModal, setShowSchemaModal] = useState(false);
+  const navigate = useNavigate();
   const [showProfileDrawer, setShowProfileDrawer] = useState(false);
   const [orderCounter, setOrderCounter] = useState(() => hydrated?.orderCounter || 105);
 
@@ -1072,6 +1078,12 @@ export default function BuyerPortalApp() {
       disabled: false,
       badge: buyerRequestedQuotes.length,
     },
+    {
+      num: 4,
+      label: 'AI Discovery',
+      disabled: false,
+      badge: 'AI',
+    },
   ];
 
   return (
@@ -1148,6 +1160,14 @@ export default function BuyerPortalApp() {
 
           {/* Right: Portal Navigation + Dev SQL Button + Profile + Logout */}
           <div className="flex items-center gap-2 shrink-0">
+            <Link
+              to="/buyer/marketplace"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-saffron-300 bg-saffron-50 hover:bg-saffron-100 text-[11px] font-semibold text-saffron-900 transition"
+            >
+              <Store className="w-3 h-3 text-saffron-700" />
+              <span className="hidden lg:inline">Service Marketplace</span>
+              <span className="lg:hidden">Book SHG</span>
+            </Link>
             <Link
               to="/"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-earth-200/80 hover:bg-earth-50 text-[11px] font-medium text-slate-600 hover:text-slate-900 transition"
@@ -1382,6 +1402,26 @@ export default function BuyerPortalApp() {
             onSimulateKycVerified={handleSimulateKycVerified}
             onLockEscrowFunds={handleLockEscrowFunds}
             onSubmitDeliverySignOff={handleSubmitDeliverySignOff}
+          />
+        )}
+
+        {activeStep === 4 && (
+          <BuyerAIAssistant
+            onSelectShg={(g) => {
+              if (g?.gid) {
+                navigate(`/buyer/marketplace/group/${g.gid}`);
+                return;
+              }
+              if (g?.primary_category) {
+                setIsDraftingNewOrder(true);
+                setDraftOrder((prev) => ({
+                  ...prev,
+                  category: g.primary_category,
+                  title: g.shg_name ? `Bulk Order Inquiry — ${g.shg_name}` : prev.title,
+                }));
+              }
+              goToStep(1);
+            }}
           />
         )}
       </main>

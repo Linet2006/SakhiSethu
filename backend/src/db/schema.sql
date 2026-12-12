@@ -71,6 +71,16 @@ CREATE TABLE IF NOT EXISTS shg_groups (
     group_name VARCHAR(180) NOT NULL,
     group_work TEXT NOT NULL,
     leader_id VARCHAR(32) NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    category VARCHAR(24) NOT NULL DEFAULT 'service',
+    cover_image_url TEXT DEFAULT '',
+    per_person_daily_wage NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    margin_percent NUMERIC(5, 2) NOT NULL DEFAULT 20.00,
+    travel_expense NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    initial_payment_percent INTEGER NOT NULL DEFAULT 30,
+    upi_id VARCHAR(120) DEFAULT '',
+    upi_qr_url TEXT DEFAULT '',
+    happiness_score NUMERIC(3, 2) NOT NULL DEFAULT 5.00,
+    total_ratings INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -99,25 +109,42 @@ CREATE TABLE IF NOT EXISTS bulk_orders (
     buyer_id UUID REFERENCES buyers(id) ON DELETE SET NULL,
     assigned_shg_id UUID REFERENCES shg_matching_profiles(shg_id) ON DELETE SET NULL,
     gid VARCHAR(32) REFERENCES shg_groups(gid) ON DELETE SET NULL,
+    order_type VARCHAR(24) NOT NULL DEFAULT 'bulk_rfq',
     title VARCHAR(200) NOT NULL,
-    category VARCHAR(30) NOT NULL DEFAULT 'GARMENTS' CHECK (
-        category IN ('GARMENTS', 'FOOD', 'HANDICRAFTS')
+    category VARCHAR(30) NOT NULL DEFAULT 'GARMENTS' CONSTRAINT bulk_orders_category_check CHECK (
+        category IN ('GARMENTS', 'FOOD', 'HANDICRAFTS', 'service', 'product')
     ),
     task_type VARCHAR(120),
     quantity INTEGER NOT NULL CHECK (quantity > 0),
+    booked_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+    workers_booked INTEGER NOT NULL DEFAULT 1,
     target_deadline DATE NOT NULL DEFAULT (CURRENT_DATE + 14),
     sample_required BOOLEAN NOT NULL DEFAULT TRUE,
 
-    -- True-cost & locked pricing snapshot
+    -- True-cost & locked pricing snapshot (Bulk RFQ + Service Booking)
     material_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
     labour_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
     margin_percent NUMERIC(5, 2) NOT NULL DEFAULT 20.00,
+    unit_quote NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    total_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
     agreed_unit_price NUMERIC(12, 2),
     buyer_fee_percent NUMERIC(5, 2) NOT NULL DEFAULT 5.00,
     buyer_fee_amount NUMERIC(12, 2),
     total_buyer_payable NUMERIC(12, 2),
+    initial_payment_percent INTEGER NOT NULL DEFAULT 30,
+    initial_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    remaining_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    initial_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked',
+    initial_payment_utr VARCHAR(120),
+    final_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked',
+    final_payment_utr VARCHAR(120),
+    delivery_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    buyer_rating NUMERIC(3, 2),
+    notes TEXT DEFAULT '',
+    idempotency_key VARCHAR(128),
 
-    status VARCHAR(30) NOT NULL DEFAULT 'OPEN_FOR_MATCH' CHECK (
+    status VARCHAR(32) NOT NULL DEFAULT 'OPEN_FOR_MATCH' CONSTRAINT bulk_orders_status_check CHECK (
         status IN (
             'OPEN_FOR_MATCH',
             'QUOTED',
@@ -131,7 +158,16 @@ CREATE TABLE IF NOT EXISTS bulk_orders (
             'DELIVERED',
             'SETTLED',
             'DISPUTED',
-            'CANCELLED'
+            'CANCELLED',
+            'pending_leader_review',
+            'voting_in_progress',
+            'awaiting_initial_payment',
+            'initial_payment_submitted',
+            'in_production',
+            'awaiting_final_payment',
+            'final_payment_submitted',
+            'distributing_payouts',
+            'settled'
         )
     ),
     qc_passed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -435,6 +471,19 @@ ALTER TABLE ledger_transactions
     ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ;
 
+CREATE TABLE IF NOT EXISTS shg_unavailable_dates (
+    id SERIAL PRIMARY KEY,
+    gid VARCHAR(32) NOT NULL REFERENCES shg_groups(gid) ON DELETE CASCADE,
+    unavailable_date DATE NOT NULL,
+    reason VARCHAR(32) NOT NULL DEFAULT 'leader_blocked',
+    order_id UUID REFERENCES bulk_orders(id) ON DELETE SET NULL,
+    order_code VARCHAR(30),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (gid, unavailable_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shg_unavailable_dates_gid ON shg_unavailable_dates(gid);
+
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -444,4 +493,81 @@ BEGIN
             ADD CONSTRAINT ledger_tx_disbursement_status_check
             CHECK (disbursement_status IN ('pending', 'sent_by_leader', 'received_by_sakhi'));
     END IF;
+END $$;
+
+-- Idempotent upgrades for existing databases upgrading from Buyer v2 to Direct Service Marketplace
+ALTER TABLE shg_groups
+    ADD COLUMN IF NOT EXISTS category VARCHAR(24) NOT NULL DEFAULT 'service',
+    ADD COLUMN IF NOT EXISTS cover_image_url TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS per_person_daily_wage NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS margin_percent NUMERIC(5, 2) NOT NULL DEFAULT 20.00,
+    ADD COLUMN IF NOT EXISTS travel_expense NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS initial_payment_percent INTEGER NOT NULL DEFAULT 30,
+    ADD COLUMN IF NOT EXISTS upi_id VARCHAR(120) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS upi_qr_url TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS happiness_score NUMERIC(3, 2) NOT NULL DEFAULT 5.00,
+    ADD COLUMN IF NOT EXISTS total_ratings INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE bulk_orders
+    ADD COLUMN IF NOT EXISTS order_type VARCHAR(24) NOT NULL DEFAULT 'bulk_rfq',
+    ADD COLUMN IF NOT EXISTS booked_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS workers_booked INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS unit_quote NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS total_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS initial_payment_percent INTEGER NOT NULL DEFAULT 30,
+    ADD COLUMN IF NOT EXISTS initial_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS remaining_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS initial_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked',
+    ADD COLUMN IF NOT EXISTS initial_payment_utr VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS final_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked',
+    ADD COLUMN IF NOT EXISTS final_payment_utr VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    ADD COLUMN IF NOT EXISTS buyer_rating NUMERIC(3, 2),
+    ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bulk_orders_idempotency_key
+    ON bulk_orders(idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'bulk_orders_status_check') THEN
+        ALTER TABLE bulk_orders DROP CONSTRAINT bulk_orders_status_check;
+    END IF;
+    ALTER TABLE bulk_orders
+        ADD CONSTRAINT bulk_orders_status_check CHECK (
+            status IN (
+                'OPEN_FOR_MATCH',
+                'QUOTED',
+                'SAMPLE_PENDING',
+                'SAMPLE_APPROVED',
+                'SHG_VOTING',
+                'ESCROW_PENDING',
+                'IN_PRODUCTION',
+                'QUALITY_GATE',
+                'DISPATCHED',
+                'DELIVERED',
+                'SETTLED',
+                'DISPUTED',
+                'CANCELLED',
+                'pending_leader_review',
+                'voting_in_progress',
+                'awaiting_initial_payment',
+                'initial_payment_submitted',
+                'in_production',
+                'awaiting_final_payment',
+                'final_payment_submitted',
+                'distributing_payouts',
+                'settled'
+            )
+        );
+
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'bulk_orders_category_check') THEN
+        ALTER TABLE bulk_orders DROP CONSTRAINT bulk_orders_category_check;
+    END IF;
+    ALTER TABLE bulk_orders
+        ADD CONSTRAINT bulk_orders_category_check CHECK (
+            category IN ('GARMENTS', 'FOOD', 'HANDICRAFTS', 'service', 'product')
+        );
 END $$;

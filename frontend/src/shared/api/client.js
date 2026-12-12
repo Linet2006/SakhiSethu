@@ -10,8 +10,15 @@ export function getApiBaseUrl() {
     return `${getApiOrigin()}/api`;
 }
 
+export function resolveMediaUrl(url) {
+    const clean = String(url || '').trim();
+    if (!clean) return '';
+    if (/^(https?:\/\/|data:|blob:)/i.test(clean)) return clean;
+    return `${getApiOrigin()}${clean.startsWith('/') ? clean : `/${clean}`}`;
+}
+
 export function getStoredToken() {
-    return localStorage.getItem(TOKEN_KEY);
+    return localStorage.getItem(TOKEN_KEY) || localStorage.getItem('sakhisetu_buyer_token');
 }
 
 export function getStoredUser() {
@@ -34,6 +41,7 @@ export function setStoredAuth(token, user) {
 export function clearStoredAuth() {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
+    localStorage.removeItem('sakhisetu_buyer_token');
     if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('sakhisetu-auth-changed'));
     }

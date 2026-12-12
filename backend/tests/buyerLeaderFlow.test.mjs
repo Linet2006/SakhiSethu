@@ -129,6 +129,7 @@ async function openSseCollector(url) {
 let server = null;
 let baseUrl = '';
 const createdOrderIds = [];
+const cleanupDates = [];
 
 before(async () => {
     await new Promise((resolve) => {
@@ -141,8 +142,27 @@ before(async () => {
 });
 
 after(async () => {
+    for (const d of cleanupDates) {
+        try {
+            await db.query(
+                'DELETE FROM shg_unavailable_dates WHERE gid = $1 AND unavailable_date = $2::date',
+                [d.gid, d.date]
+            );
+        } catch (err) {
+            console.error('[E2E Date Cleanup Error]', err.message);
+        }
+    }
     for (const orderId of createdOrderIds) {
         try {
+            await db.query('DELETE FROM shg_unavailable_dates WHERE order_id = $1::uuid', [orderId]);
+            await db.query(
+                `UPDATE sakhi_current_status
+                 SET current_task_id = NULL, order_code = NULL, assigned_units = 0, completed_units = 0, percent_completed = 0
+                 WHERE current_task_id = $1::uuid`,
+                [orderId]
+            );
+            await db.query('DELETE FROM sakhi_history WHERE task_id = $1::uuid', [orderId]);
+            await db.query('DELETE FROM votes WHERE order_id = $1::uuid', [orderId]);
             await db.query('DELETE FROM buyer_escrow_transactions WHERE order_id = $1::uuid', [orderId]);
             await db.query('DELETE FROM bulk_orders WHERE id = $1::uuid', [orderId]);
         } catch (err) {
@@ -426,4 +446,179 @@ test('End-to-End Buyer <-> Leader <-> SSE flow against live Supabase PostgreSQL'
         await buyerStream.close();
         await groupStream.close();
     }
+});
+
+test('Direct Service Marketplace: Leader Settings, Calendar Block, Service Booking, Majority Vote & Two-Stage UTR Privacy Gate', async () => {
+    const [buyerLogin, leaderLogin, sakhi1Login, sakhi2Login] = await Promise.all([
+        apiJson(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { role: 'buyer', id: 'BYR-101', password: DEMO_PASSWORD },
+        }),
+        apiJson(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { role: 'leader', id: 'LDR-101', password: DEMO_PASSWORD },
+        }),
+        apiJson(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { role: 'sakhi', id: 'SKH-101', password: DEMO_PASSWORD },
+        }),
+        apiJson(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { role: 'sakhi', id: 'SKH-102', password: DEMO_PASSWORD },
+        }),
+    ]);
+
+    assert.equal(buyerLogin.status, 200);
+    assert.equal(leaderLogin.status, 200);
+    assert.equal(sakhi1Login.status, 200);
+    assert.equal(sakhi2Login.status, 200);
+
+    const buyerToken = buyerLogin.json.token;
+    const leaderToken = leaderLogin.json.token;
+    const sakhi1Token = sakhi1Login.json.token;
+    const sakhi2Token = sakhi2Login.json.token;
+
+    // 1. Leader saves pricing/UPI settings & blocks/unblocks a temporary calendar date
+    const testBlockedDate = '2099-06-10';
+    const bookingDate = '2099-06-15';
+    cleanupDates.push({ gid: 'SHG-KAMRUP-01', date: testBlockedDate });
+    cleanupDates.push({ gid: 'SHG-KAMRUP-01', date: bookingDate });
+
+    const settingsRes = await apiJson(baseUrl, '/api/leader/group-settings', {
+        method: 'PATCH',
+        token: leaderToken,
+        body: {
+            perPersonDailyWage: 550,
+            marginPercent: 20,
+            travelExpense: 250,
+            initialPaymentPercent: 30,
+            upiId: 'rangapara.shg@okaxis',
+            category: 'service',
+        },
+    });
+    assert.equal(settingsRes.status, 200);
+    assert.equal(settingsRes.json.groupSettings.perPersonDailyWage, 550);
+
+    const blockRes = await apiJson(baseUrl, '/api/leader/unavailable-dates', {
+        method: 'POST',
+        token: leaderToken,
+        body: { date: testBlockedDate },
+    });
+    assert.equal(blockRes.status, 201);
+
+    const unblockRes = await apiJson(baseUrl, `/api/leader/unavailable-dates/${testBlockedDate}`, {
+        method: 'DELETE',
+        token: leaderToken,
+    });
+    assert.equal(unblockRes.status, 200);
+
+    // 2. Buyer browses Marketplace & group detail (ZERO private PII leaked)
+    const [acctRes, groupsRes, groupDetailRes] = await Promise.all([
+        apiJson(baseUrl, '/api/buyer/account', { token: buyerToken }),
+        apiJson(baseUrl, '/api/buyer/groups', { token: buyerToken }),
+        apiJson(baseUrl, '/api/buyer/groups/SHG-KAMRUP-01', { token: buyerToken }),
+    ]);
+    assert.equal(acctRes.status, 200);
+    assert.equal(acctRes.json.account.id, 'BYR-101');
+    assert.equal(groupsRes.status, 200);
+    assert.ok(groupsRes.json.groups.some((g) => g.gid === 'SHG-KAMRUP-01'));
+    assert.equal(groupDetailRes.status, 200);
+    assertNoSensitiveBuyerLeak(groupsRes.json);
+    assertNoSensitiveBuyerLeak(groupDetailRes.json);
+
+    // 3. Buyer submits direct service booking -> UPI QR & Leader Phone MUST be hidden until accepted
+    const bookingRes = await apiJson(baseUrl, '/api/buyer/orders', {
+        method: 'POST',
+        token: buyerToken,
+        body: {
+            gid: 'SHG-KAMRUP-01',
+            booked_dates: [bookingDate],
+            workers_booked: 2,
+            notes: 'E2E Terracotta Artisan Workshop Service',
+        },
+    });
+    assert.equal(bookingRes.status, 201);
+    const bookedOrder = bookingRes.json.order;
+    createdOrderIds.push(bookedOrder.id);
+    assert.equal(bookedOrder.status, 'pending_leader_review');
+    // 2 * 1 * 550 = 1100; +20% (220) + 250 = 1570; 30% initial = 471
+    assert.equal(Number(bookedOrder.total_price), 1570);
+    assert.equal(Number(bookedOrder.initial_amount), 471);
+
+    const payLockedRes = await apiJson(baseUrl, '/api/buyer/payments', { token: buyerToken });
+    assert.equal(payLockedRes.status, 200);
+    const lockedEntry = payLockedRes.json.payments.find((p) => p.order_id === bookedOrder.order_code);
+    assert.ok(lockedEntry);
+    assert.equal(lockedEntry.upi_id, null);
+    assert.equal(lockedEntry.leader_phone, null);
+
+    // 4. Leader launches order_accept vote -> moves booking to voting_in_progress -> Sakhis vote YES -> Leader accepts
+    const voteRes = await apiJson(baseUrl, '/api/leader/votes', {
+        method: 'POST',
+        token: leaderToken,
+        body: {
+            orderId: bookedOrder.order_code,
+            voteType: 'order_accept',
+            question: `Accept service booking ${bookedOrder.order_code}?`,
+            language: 'Hindi',
+        },
+    });
+    assert.equal(voteRes.status, 201);
+    const voteId = voteRes.json.vote.id;
+
+    // Leader cannot accept before majority passes
+    const prematureAccept = await apiJson(baseUrl, `/api/leader/orders/${bookedOrder.order_code}/accept`, {
+        method: 'POST',
+        token: leaderToken,
+    });
+    assert.equal(prematureAccept.status, 403);
+
+    const v1 = await apiJson(baseUrl, `/api/sakhi/votes/${voteId}`, {
+        method: 'POST',
+        token: sakhi1Token,
+        body: { choice: 'YES' },
+    });
+    assert.equal(v1.status, 200);
+    const v2 = await apiJson(baseUrl, `/api/sakhi/votes/${voteId}`, {
+        method: 'POST',
+        token: sakhi2Token,
+        body: { choice: 'YES' },
+    });
+    assert.equal(v2.status, 200);
+    assert.equal(v2.json.vote.majorityReached, true);
+
+    const acceptRes = await apiJson(baseUrl, `/api/leader/orders/${bookedOrder.order_code}/accept`, {
+        method: 'POST',
+        token: leaderToken,
+    });
+    assert.equal(acceptRes.status, 200);
+    assert.equal(acceptRes.json.order.status, 'awaiting_initial_payment');
+
+    // Booking date is now locked on SHG calendar, and UPI ID + Leader phone unlock
+    const groupDetailAfter = await apiJson(baseUrl, '/api/buyer/groups/SHG-KAMRUP-01', { token: buyerToken });
+    assert.ok(groupDetailAfter.json.unavailable_dates.includes(bookingDate));
+
+    const payUnlockedRes = await apiJson(baseUrl, '/api/buyer/payments', { token: buyerToken });
+    const unlockedEntry = payUnlockedRes.json.payments.find((p) => p.order_id === bookedOrder.order_code);
+    assert.equal(unlockedEntry.upi_id, 'rangapara.shg@okaxis');
+    assert.ok(unlockedEntry.leader_phone);
+
+    // 5. Buyer submits Initial UTR -> Leader verifies -> In Production & Sakhis allocated
+    const utrRes = await apiJson(baseUrl, `/api/buyer/orders/${bookedOrder.order_code}/pay`, {
+        method: 'POST',
+        token: buyerToken,
+        body: { paymentStage: 'initial', utr: 'UTR998877665544' },
+    });
+    assert.equal(utrRes.status, 200);
+    assert.equal(utrRes.json.order.status, 'initial_payment_submitted');
+
+    const confirmPayRes = await apiJson(baseUrl, `/api/leader/orders/${bookedOrder.order_code}/confirm-payment`, {
+        method: 'POST',
+        token: leaderToken,
+        body: { paymentStage: 'initial' },
+    });
+    assert.equal(confirmPayRes.status, 200);
+    assert.equal(confirmPayRes.json.order.status, 'in_production');
+    assert.equal(Number(confirmPayRes.json.order.amount_paid), 471);
+    assert.equal(confirmPayRes.json.allocations.length, 3);
 });

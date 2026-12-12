@@ -26,7 +26,14 @@ export function getBuyerApiOrigin() {
 export function getBuyerToken() {
   if (typeof window === 'undefined') return null;
   try {
-    return window.localStorage.getItem(BUYER_TOKEN_KEY);
+    const direct = window.localStorage.getItem(BUYER_TOKEN_KEY);
+    if (direct) return direct;
+    const rawUser = window.localStorage.getItem('sakhisetu_user');
+    const parsedUser = rawUser ? JSON.parse(rawUser) : null;
+    if (parsedUser?.role === 'buyer') {
+      return window.localStorage.getItem('sakhisetu_token');
+    }
+    return null;
   } catch {
     return null;
   }
@@ -37,6 +44,7 @@ export function setBuyerToken(token) {
   try {
     if (token) {
       window.localStorage.setItem(BUYER_TOKEN_KEY, token);
+      window.localStorage.setItem('sakhisetu_token', token);
     } else {
       window.localStorage.removeItem(BUYER_TOKEN_KEY);
     }
@@ -47,6 +55,17 @@ export function setBuyerToken(token) {
 
 export function clearBuyerToken() {
   setBuyerToken(null);
+  if (typeof window === 'undefined') return;
+  try {
+    const rawUser = window.localStorage.getItem('sakhisetu_user');
+    const parsedUser = rawUser ? JSON.parse(rawUser) : null;
+    if (parsedUser?.role === 'buyer') {
+      window.localStorage.removeItem('sakhisetu_token');
+      window.localStorage.removeItem('sakhisetu_user');
+    }
+  } catch {
+    // Ignore
+  }
 }
 
 async function buyerRequest(path, options = {}) {
@@ -106,6 +125,21 @@ export async function verifyBuyerOtp(phone, otp) {
   });
   if (result?.token) {
     setBuyerToken(result.token);
+    if (typeof window !== 'undefined' && result?.buyer) {
+      try {
+        window.localStorage.setItem(
+          'sakhisetu_user',
+          JSON.stringify({
+            id: result.buyer.user_id || result.buyer.id,
+            buyerId: result.buyer.id,
+            role: 'buyer',
+            name: result.buyer.contact_name,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
   }
   return result;
 }

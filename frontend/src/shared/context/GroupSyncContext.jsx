@@ -14,6 +14,7 @@ export function GroupSyncProvider({ children }) {
     const [payoutBatch, setPayoutBatch] = useState(null);
     const [spokenMinutes, setSpokenMinutes] = useState([]);
     const [buyerRequests, setBuyerRequests] = useState([]);
+    const [unavailableDates, setUnavailableDates] = useState([]);
 
     // Sakhi-specific synced slices
     const [personalData, setPersonalData] = useState(null);
@@ -50,6 +51,7 @@ export function GroupSyncProvider({ children }) {
             setSpokenMinutes([]);
             setAnnouncements([]);
             setBuyerRequests([]);
+            setUnavailableDates([]);
             setPersonalData(null);
             setCurrentStatus(null);
             setHistory([]);
@@ -74,6 +76,7 @@ export function GroupSyncProvider({ children }) {
                 setPayoutBatch(data.payoutBatch || null);
                 setSpokenMinutes(data.spokenMinutes || []);
                 setAnnouncements(data.announcements || []);
+                setUnavailableDates(data.unavailableDates || []);
                 setBuyerRequests(Array.isArray(buyerReqRes?.requests) ? buyerReqRes.requests : []);
             } else if (user.role === 'sakhi') {
                 const data = await apiRequest('/sakhi/dashboard');
@@ -128,6 +131,12 @@ export function GroupSyncProvider({ children }) {
             'ESCROW_FUNDED',
             'ORDER_DISPATCHED',
             'DELIVERY_CONFIRMED',
+            'ORDER_ACCEPTED',
+            'PAYMENT_SUBMITTED',
+            'PAYMENT_VERIFIED',
+            'GROUP_SETTINGS_UPDATED',
+            'CALENDAR_UPDATED',
+            'GROUP_RATED',
         ];
 
         const handler = () => {
@@ -211,12 +220,12 @@ export function GroupSyncProvider({ children }) {
     );
 
     const updateBuyerOrderStatus = useCallback(
-        async ({ stage, orderId }) => {
+        async ({ stage, status, deliveryStatus, orderId }) => {
             const targetId = orderId || activeOrder?.orderId;
             if (!targetId) return null;
             const res = await apiRequest(`/leader/orders/${encodeURIComponent(targetId)}/status`, {
                 method: 'PATCH',
-                body: { status: stage },
+                body: { status: status || stage, stage, deliveryStatus },
             });
             await refreshDashboard();
             return res.order;
@@ -412,11 +421,82 @@ export function GroupSyncProvider({ children }) {
         [refreshDashboard]
     );
 
+    const updateGroupSettings = useCallback(
+        async (payload) => {
+            const res = await apiRequest('/leader/group-settings', {
+                method: 'PATCH',
+                body: payload,
+            });
+            await refreshDashboard();
+            return res.groupSettings;
+        },
+        [refreshDashboard]
+    );
+
+    const uploadGroupMedia = useCallback(
+        async (formData) => {
+            const res = await apiRequest('/leader/group-settings/upload', {
+                method: 'POST',
+                body: formData,
+            });
+            await refreshDashboard();
+            return res;
+        },
+        [refreshDashboard]
+    );
+
+    const blockUnavailableDate = useCallback(
+        async (date) => {
+            const res = await apiRequest('/leader/unavailable-dates', {
+                method: 'POST',
+                body: { date },
+            });
+            await refreshDashboard();
+            return res.date;
+        },
+        [refreshDashboard]
+    );
+
+    const unblockUnavailableDate = useCallback(
+        async (date) => {
+            const res = await apiRequest(`/leader/unavailable-dates/${encodeURIComponent(date)}`, {
+                method: 'DELETE',
+            });
+            await refreshDashboard();
+            return res;
+        },
+        [refreshDashboard]
+    );
+
+    const acceptBuyerOrder = useCallback(
+        async (orderId) => {
+            const res = await apiRequest(`/leader/orders/${encodeURIComponent(orderId)}/accept`, {
+                method: 'POST',
+            });
+            await refreshDashboard();
+            return res.order;
+        },
+        [refreshDashboard]
+    );
+
+    const confirmOrderPayment = useCallback(
+        async (orderId, paymentStage) => {
+            const res = await apiRequest(`/leader/orders/${encodeURIComponent(orderId)}/confirm-payment`, {
+                method: 'POST',
+                body: { paymentStage },
+            });
+            await refreshDashboard();
+            return res.order;
+        },
+        [refreshDashboard]
+    );
+
     const value = useMemo(
         () => ({
             groupInfo,
             members,
             orders,
+            unavailableDates,
             activeOrder,
             activeVote,
             sharedWork,
@@ -449,11 +529,18 @@ export function GroupSyncProvider({ children }) {
             submitBuyerRequestQuote,
             submitBuyerSample,
             dispatchBuyerOrder,
+            updateGroupSettings,
+            uploadGroupMedia,
+            blockUnavailableDate,
+            unblockUnavailableDate,
+            acceptBuyerOrder,
+            confirmOrderPayment,
         }),
         [
             groupInfo,
             members,
             orders,
+            unavailableDates,
             activeOrder,
             activeVote,
             sharedWork,
@@ -486,6 +573,12 @@ export function GroupSyncProvider({ children }) {
             submitBuyerRequestQuote,
             submitBuyerSample,
             dispatchBuyerOrder,
+            updateGroupSettings,
+            uploadGroupMedia,
+            blockUnavailableDate,
+            unblockUnavailableDate,
+            acceptBuyerOrder,
+            confirmOrderPayment,
         ]
     );
 

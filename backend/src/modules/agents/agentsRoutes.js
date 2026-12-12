@@ -399,18 +399,41 @@ router.post('/buyer/chat', authenticateToken, requireRole('buyer'), async (req, 
         // STRICT PRIVACY: Query sanitized SHG catalog without Leader phone, email, banking, or Sakhi PII
         const groupsRes = await db.query(
             `SELECT smp.shg_id, smp.nrlm_shg_code, smp.shg_name, smp.block_name, smp.district, smp.state,
-                    smp.clf_name, smp.member_count, smp.primary_category, smp.specialties,
+                    smp.clf_name, smp.member_count AS catalog_member_count, smp.primary_category, smp.specialties,
                     smp.price_tier, smp.avg_quality_score, smp.on_time_delivery_pct,
                     smp.monthly_unit_capacity, smp.current_available_capacity, smp.certifications,
-                    sg.gid
+                    sg.gid, sg.group_name, sg.group_work, sg.per_person_daily_wage,
+                    sg.margin_percent, sg.travel_expense, sg.initial_payment_percent,
+                    sg.happiness_score, sg.total_ratings,
+                    COUNT(DISTINCT sp.user_id)::int AS live_member_count,
+                    COALESCE(
+                        JSON_AGG(DISTINCT TO_CHAR(ud.unavailable_date, 'YYYY-MM-DD'))
+                        FILTER (WHERE ud.unavailable_date IS NOT NULL),
+                        '[]'::json
+                    ) AS unavailable_dates
              FROM shg_matching_profiles smp
              LEFT JOIN shg_groups sg ON sg.shg_id = smp.shg_id
+             LEFT JOIN sakhi_profiles sp ON sp.gid = sg.gid
+             LEFT JOIN shg_unavailable_dates ud ON ud.gid = sg.gid AND ud.unavailable_date >= CURRENT_DATE
              WHERE smp.is_active = TRUE
-             ORDER BY smp.avg_quality_score DESC
+             GROUP BY smp.shg_id, sg.gid
+             ORDER BY (sg.gid IS NOT NULL) DESC, smp.avg_quality_score DESC
              LIMIT 30`
         );
 
-        const catalog = groupsRes.rows;
+        const catalog = groupsRes.rows.map((r) => ({
+            ...r,
+            group_name: r.group_name || r.shg_name,
+            group_work:
+                r.group_work ||
+                (Array.isArray(r.specialties) ? r.specialties.join(', ') : r.primary_category),
+            member_count: r.gid ? r.live_member_count : r.catalog_member_count,
+            per_person_daily_wage: Number(r.per_person_daily_wage) || 0,
+            happiness_score:
+                r.gid && Number(r.happiness_score) > 0
+                    ? Number(r.happiness_score)
+                    : Number(r.avg_quality_score) || 0,
+        }));
         const systemInstruction = [
             'You are SakhiSetu Buyer Discovery Assistant.',
             'Recommend ONLY SHGs present in LIVE POSTGRESQL CONTEXT matching the buyer request (category, specialties, location, capacity).',

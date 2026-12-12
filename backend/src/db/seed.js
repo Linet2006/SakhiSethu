@@ -173,6 +173,13 @@ function buildSeedData(profiles) {
             nrlm_shg_code: rangaparaShg.nrlm_shg_code,
             group_name: formatShgDisplayName(rangaparaShg.shg_name),
             group_work: (rangaparaShg.specialties || ['Terracotta Planters', 'Fragile Clay Lamps']).join(', '),
+            category: 'service',
+            per_person_daily_wage: 550,
+            margin_percent: 20,
+            travel_expense: 250,
+            initial_payment_percent: 30,
+            upi_id: 'rangapara.shg@okaxis',
+            happiness_score: 4.88,
             leader: {
                 id: 'LDR-101',
                 name: 'Minoti Kalita',
@@ -220,6 +227,13 @@ function buildSeedData(profiles) {
             nrlm_shg_code: topFoodShg.nrlm_shg_code,
             group_name: formatShgDisplayName(topFoodShg.shg_name),
             group_work: (topFoodShg.specialties || ['Dehydrated Chips', 'Jaggery Snacks']).join(', '),
+            category: 'service',
+            per_person_daily_wage: 500,
+            margin_percent: 18,
+            travel_expense: 200,
+            initial_payment_percent: 30,
+            upi_id: 'dahshin.shg@okaxis',
+            happiness_score: 4.92,
             leader: {
                 id: 'LDR-201',
                 name: 'Farida Begum',
@@ -409,14 +423,39 @@ async function seedDatabase(withTx = db.withTransaction) {
             );
 
             await client.query(
-                `INSERT INTO shg_groups (gid, shg_id, group_name, group_work, leader_id)
-                 VALUES ($1, $2::uuid, $3, $4, $5)
+                `INSERT INTO shg_groups (
+                    gid, shg_id, group_name, group_work, leader_id,
+                    category, per_person_daily_wage, margin_percent, travel_expense,
+                    initial_payment_percent, upi_id, happiness_score
+                 )
+                 VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  ON CONFLICT (gid) DO UPDATE SET
                     shg_id = EXCLUDED.shg_id,
                     group_name = EXCLUDED.group_name,
                     group_work = EXCLUDED.group_work,
-                    leader_id = EXCLUDED.leader_id`,
-                [grp.gid, grp.shg_id, grp.group_name, grp.group_work, grp.leader.id]
+                    leader_id = EXCLUDED.leader_id,
+                    per_person_daily_wage = CASE
+                        WHEN shg_groups.per_person_daily_wage = 0 THEN EXCLUDED.per_person_daily_wage
+                        ELSE shg_groups.per_person_daily_wage
+                    END,
+                    upi_id = CASE
+                        WHEN COALESCE(shg_groups.upi_id, '') = '' THEN EXCLUDED.upi_id
+                        ELSE shg_groups.upi_id
+                    END`,
+                [
+                    grp.gid,
+                    grp.shg_id,
+                    grp.group_name,
+                    grp.group_work,
+                    grp.leader.id,
+                    grp.category || 'service',
+                    grp.per_person_daily_wage ?? 500,
+                    grp.margin_percent ?? 20,
+                    grp.travel_expense ?? 200,
+                    grp.initial_payment_percent ?? 30,
+                    grp.upi_id || '',
+                    grp.happiness_score ?? 4.85,
+                ]
             );
 
             for (const sakhi of grp.sakhis) {

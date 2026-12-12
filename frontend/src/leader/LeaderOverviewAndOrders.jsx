@@ -295,14 +295,23 @@ export function LeaderOverview() {
 export function LeaderOrdersAndQC() {
     const {
         members,
+        orders,
         activeOrder,
         activeVote,
+        startVote,
+        acceptBuyerOrder,
+        confirmOrderPayment,
         createOrder,
         updateBuyerOrderStatus,
         allocateOrder,
         saveQcChecklist,
         triggerRawMaterials,
     } = useGroupSync();
+
+    const serviceOrders = useMemo(
+        () => (orders || []).filter((o) => o.order_type === 'service_booking'),
+        [orders]
+    );
 
     // True-Cost Quote Builder state
     const [materialCost, setMaterialCost] = useState('');
@@ -458,8 +467,220 @@ export function LeaderOrdersAndQC() {
                 </div>
             )}
 
-            {/* Incoming Live Buyer Requests (Quotes, Samples, Dispatch) */}
+            {/* Incoming Live Buyer Requests (Bulk B2B Quotes, Samples, Dispatch) */}
             <IncomingBuyerRequestsPanel />
+
+            {/* Incoming Direct SHG Service Bookings & Two-Stage UTR Verification */}
+            <section className="rounded-2xl border border-[#072B27]/12 bg-white p-6 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h2 className="font-serif text-lg font-bold">
+                            Incoming Service Booking Requests
+                        </h2>
+                        <p className="text-xs text-[#072B27]/65">
+                            Launch Worker Vote → Accept Order &amp; Unlock Initial Payment → Verify UTR → Production &amp; Final Payment
+                        </p>
+                    </div>
+                    <span className="rounded-full bg-[#FAF8F3] px-3 py-1 text-[11px] font-bold text-[#072B27]">
+                        {serviceOrders.length} Service Bookings
+                    </span>
+                </div>
+
+                {serviceOrders.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[#072B27]/20 bg-[#FAF8F3] p-5 text-center text-xs text-[#072B27]/65">
+                        No direct service bookings received yet. Bookings from the SHG Service Marketplace will appear here live.
+                    </div>
+                ) : (
+                    <div className="space-y-3">
+                        {serviceOrders.map((ord) => {
+                            const orderRef = ord.order_id || ord.order_code || ord.id;
+                            const canAccept =
+                                ord.status === 'voting_in_progress' &&
+                                (activeVote?.orderRef === orderRef || activeVote?.orderId === ord.id) &&
+                                activeVote?.majorityReached;
+
+                            return (
+                                <div
+                                    key={ord.id || orderRef}
+                                    className="rounded-xl border border-[#072B27]/12 bg-[#FAF8F3] p-4 space-y-3 text-xs"
+                                >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div>
+                                            <span className="font-mono font-bold text-[#0F8B78]">
+                                                {orderRef}
+                                            </span>{' '}
+                                            <span className="font-bold text-[#072B27]">{ord.title}</span>
+                                            <p className="text-[11px] text-[#072B27]/65">
+                                                Dates:{' '}
+                                                {Array.isArray(ord.booked_dates) && ord.booked_dates.length > 0
+                                                    ? ord.booked_dates.join(', ')
+                                                    : '—'}{' '}
+                                                • Workers: {ord.workers_booked} • Total: ₹
+                                                {Number(ord.total_price || 0).toLocaleString('en-IN')}
+                                            </p>
+                                        </div>
+
+                                        <div className="flex flex-wrap gap-2">
+                                            <span className="rounded-full bg-[#072B27] px-3 py-1 text-[11px] font-bold text-white">
+                                                {ord.status}
+                                            </span>
+                                            <span className="rounded-full bg-white px-3 py-1 text-[11px] font-bold text-[#C84B11]">
+                                                Delivery: {ord.delivery_status}
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    {(ord.initial_payment_utr || ord.final_payment_utr) && (
+                                        <div className="rounded-lg bg-white px-3 py-2 text-[11px] text-[#072B27]">
+                                            {ord.initial_payment_utr && (
+                                                <span>
+                                                    Initial UTR:{' '}
+                                                    <strong className="font-mono">{ord.initial_payment_utr}</strong> (
+                                                    {ord.initial_payment_status}){' '}
+                                                </span>
+                                            )}
+                                            {ord.final_payment_utr && (
+                                                <span className="ml-2">
+                                                    Final UTR:{' '}
+                                                    <strong className="font-mono">{ord.final_payment_utr}</strong> (
+                                                    {ord.final_payment_status})
+                                                </span>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    <div className="flex flex-wrap gap-2">
+                                        {ord.status === 'pending_leader_review' && (
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    try {
+                                                        await startVote({
+                                                            orderRef,
+                                                            voteType: 'order_accept',
+                                                            question: `Accept booking ${orderRef} (${ord.title})?`,
+                                                            language: 'Hindi',
+                                                        });
+                                                        setStatusNotice(`Worker vote launched for ${orderRef}.`);
+                                                    } catch (err) {
+                                                        setStatusNotice(err.message);
+                                                    }
+                                                }}
+                                                className="rounded-lg bg-[#E59500] px-3 py-2 font-bold text-[#072B27]"
+                                            >
+                                                Launch Worker Vote
+                                            </button>
+                                        )}
+
+                                        {ord.status === 'voting_in_progress' && (
+                                            <button
+                                                type="button"
+                                                disabled={!canAccept}
+                                                onClick={async () => {
+                                                    try {
+                                                        await acceptBuyerOrder(orderRef);
+                                                        setStatusNotice(
+                                                            `Order ${orderRef} accepted & Buyer initial payment unlocked.`
+                                                        );
+                                                    } catch (err) {
+                                                        setStatusNotice(err.message);
+                                                    }
+                                                }}
+                                                className={`rounded-lg px-3 py-2 font-bold ${
+                                                    canAccept
+                                                        ? 'bg-[#0F8B78] text-white'
+                                                        : 'cursor-not-allowed bg-white text-[#072B27]/40'
+                                                }`}
+                                            >
+                                                Accept Order &amp; Unlock Buyer Initial Payment
+                                            </button>
+                                        )}
+
+                                        {(ord.status === 'initial_payment_submitted' ||
+                                            ord.status === 'awaiting_initial_payment') && (
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    try {
+                                                        await confirmOrderPayment(orderRef, 'initial');
+                                                        setStatusNotice(
+                                                            `Initial payment verified for ${orderRef}. Order is now In Production & allocated to Sakhis.`
+                                                        );
+                                                    } catch (err) {
+                                                        setStatusNotice(err.message);
+                                                    }
+                                                }}
+                                                className="rounded-lg bg-[#0F8B78] px-3 py-2 font-bold text-white"
+                                            >
+                                                Verify &amp; Confirm Initial Payment
+                                            </button>
+                                        )}
+
+                                        {ord.status === 'in_production' && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        try {
+                                                            await allocateOrder(orderRef);
+                                                            setStatusNotice(`Allocated ${orderRef} to Sakhis.`);
+                                                        } catch (err) {
+                                                            setStatusNotice(err.message);
+                                                        }
+                                                    }}
+                                                    className="rounded-lg bg-[#072B27] px-3 py-2 font-bold text-white"
+                                                >
+                                                    Allocate to Sakhis
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        try {
+                                                            await updateBuyerOrderStatus({
+                                                                orderId: orderRef,
+                                                                stage: 'awaiting_final_payment',
+                                                                deliveryStatus: 'completed',
+                                                            });
+                                                            setStatusNotice(
+                                                                `${orderRef} marked Completed & Final Payment unlocked for Buyer.`
+                                                            );
+                                                        } catch (err) {
+                                                            setStatusNotice(err.message);
+                                                        }
+                                                    }}
+                                                    className="rounded-lg bg-[#E59500] px-3 py-2 font-bold text-[#072B27]"
+                                                >
+                                                    Mark Completed &amp; Unlock Final Payment
+                                                </button>
+                                            </>
+                                        )}
+
+                                        {(ord.status === 'final_payment_submitted' ||
+                                            ord.status === 'awaiting_final_payment') && (
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    try {
+                                                        await confirmOrderPayment(orderRef, 'final');
+                                                        setStatusNotice(
+                                                            `Final payment verified for ${orderRef}. Go to Payouts to distribute wages to Sakhis.`
+                                                        );
+                                                    } catch (err) {
+                                                        setStatusNotice(err.message);
+                                                    }
+                                                }}
+                                                className="rounded-lg bg-[#0F8B78] px-3 py-2 font-bold text-white"
+                                            >
+                                                Verify &amp; Confirm Final Payment
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                )}
+            </section>
 
             <div className="grid gap-6 lg:grid-cols-2">
                 {/* 1. True-Cost Quote Builder */}

@@ -136,6 +136,9 @@ export default function AuthPage() {
                 },
             });
             setStoredAuth(data.token, data.user);
+            if (data.user.role === 'buyer') {
+                localStorage.setItem('sakhisetu_buyer_token', data.token);
+            }
             const routeMap = {
                 sakhi: '/sakhi',
                 leader: '/leader',
@@ -189,7 +192,14 @@ export default function AuthPage() {
                             className="inline-flex items-center gap-1.5 rounded-xl bg-[#072B27] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0D3F39] transition"
                         >
                             <ShoppingBag className="h-3.5 w-3.5 text-[#F5A623]" />
-                            Buyer Portal (/buyer)
+                            Bulk Sourcing (/buyer)
+                        </Link>
+                        <Link
+                            to="/buyer/marketplace"
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#072B27]/10 border border-[#072B27]/25 px-3.5 py-2 text-xs font-semibold text-[#072B27] hover:bg-[#072B27]/20 transition"
+                        >
+                            <ShoppingBag className="h-3.5 w-3.5 text-[#0F8B78]" />
+                            SHG Marketplace
                         </Link>
                         <Link
                             to="/leader"
